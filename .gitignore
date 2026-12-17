@@ -1,0 +1,9 @@
+node_modules/
+.next/
+.env
+.env.*
+!.env.example
+.convex/
+coverage/
+*.tsbuildinfo
+.n8n/

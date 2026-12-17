@@ -1,0 +1,145 @@
+{
+  "name": "LendLoop — error handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "wf-c-trigger",
+      "name": "Workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Best-effort extraction of loan context from the failed execution's JSON and\n// a signed failure report body for Convex. If no loanId can be found the\n// failure is logged loudly inside n8n (executions view) — Convex has no way\n// to attribute it to a loan, so nothing is reported there.\nconst crypto = require(\"crypto\");\nconst secret = $env.N8N_SHARED_SECRET;\nif (!secret) throw new Error(\"N8N_SHARED_SECRET is not set\");\nconst base = ($env.LENDLOOP_CONVEX_URL || \"\").replace(/\\/+$/, \"\");\nif (!base) throw new Error(\"LENDLOOP_CONVEX_URL is not set\");\nconst raw = JSON.stringify($input.first().json ?? {});\nconst loanMatch = raw.match(/\"loanId\":\"([^\"]+)\"/) || raw.match(/[a-z0-9]{20,}loans/i);\nconst loanId = loanMatch ? (loanMatch[1] ?? loanMatch[0]) : null;\nconst dateKey = new Date().toISOString().slice(0, 10);\nif (!loanId) {\n  console.error(`[LendLoop] workflow error, no loanId in payload: ${raw.slice(0, 500)}`);\n  return [{ json: { reported: false, reason: \"no_loan_id_in_error_payload\" } }];\n}\nconst body = JSON.stringify({\n  loanId,\n  sourceKind: ($input.first().json?.workflow?.name ?? \"unknown-workflow\").slice(0, 60),\n  dateKey,\n  detail: (raw.match(/\"message\":\"([^\"]{0,300})/) || [null, \"n8n step failed\"])[1],\n});\nconst timestamp = String(Date.now());\nconst signature = crypto\n  .createHmac(\"sha256\", secret)\n  .update(`${timestamp}.${body}`, \"utf8\")\n  .digest(\"hex\");\nreturn [{ json: { reported: true, url: `${base}/api/automation/delivery-failures`, body, timestamp, signature } }];\n"
+      },
+      "id": "wf-c-report",
+      "name": "Build failure report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf-c-if-cond",
+              "leftValue": "={$json.reported}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "wf-c-if",
+      "name": "Attributable to a loan?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "allowUnauthorizedCerts": false
+        }
+      },
+      "id": "wf-c-report-http",
+      "name": "Report failure to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Workflow error": {
+      "main": [
+        [
+          {
+            "node": "Build failure report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build failure report": {
+      "main": [
+        [
+          {
+            "node": "Attributable to a loan?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attributable to a loan?": {
+      "main": [
+        [
+          {
+            "node": "Report failure to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "id": "lendloop-error-handler"
+}

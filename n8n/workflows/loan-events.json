@@ -1,0 +1,173 @@
+{
+  "name": "LendLoop — loan event notifications",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "wf-a-webhook",
+      "name": "Loan event webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "lendloop-loan-events"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify HMAC-SHA256 over `${timestamp}.${rawBody}` (anti-replay + tamper\n// check). Mirrors convex/lib/hmac.ts — keep both in sync. The webhook node has\n// the \"raw body\" option enabled, which puts the EXACT request bytes in the\n// binary property \"data\"; n8n does NOT expose json.rawBody.\nconst crypto = require(\"crypto\");\nconst MAX_SKEW_MS = 5 * 60 * 1000;\nconst secret = $env.N8N_SHARED_SECRET;\nif (!secret) {\n  throw new Error(\"N8N_SHARED_SECRET env var is not set on the n8n container\");\n}\nconst item = $input.first();\nconst headers = (item.json && item.json.headers) || {};\nconst timestamp = headers[\"x-lendloop-timestamp\"];\nconst signature = headers[\"x-lendloop-signature\"];\nif (!timestamp || !signature) {\n  return [{ json: { valid: false, reason: \"missing_headers\" } }];\n}\nif (!/^\\d+$/.test(String(timestamp))) {\n  return [{ json: { valid: false, reason: \"malformed_timestamp\" } }];\n}\nif (Math.abs(Date.now() - Number(timestamp)) > MAX_SKEW_MS) {\n  return [{ json: { valid: false, reason: \"expired\" } }];\n}\nif (!/^[0-9a-fA-F]{64}$/.test(String(signature))) {\n  return [{ json: { valid: false, reason: \"malformed_signature\" } }];\n}\nlet rawBody = \"\";\nif (item.binary && item.binary.data) {\n  rawBody = (await this.helpers.getBinaryDataBuffer(0, \"data\")).toString(\"utf8\");\n}\nconst expected = crypto\n  .createHmac(\"sha256\", secret)\n  .update(`${timestamp}.${rawBody}`, \"utf8\")\n  .digest(\"hex\");\nconst provided = Buffer.from(String(signature), \"hex\");\nconst expectedBuf = Buffer.from(expected, \"hex\");\n// Constant-time comparison (both buffers are 32 bytes after the checks above).\nif (provided.length !== expectedBuf.length || !crypto.timingSafeEqual(expectedBuf, provided)) {\n  return [{ json: { valid: false, reason: \"signature_mismatch\" } }];\n}\nlet body = {};\ntry { body = JSON.parse(rawBody || \"{}\"); } catch (e) {\n  return [{ json: { valid: false, reason: \"invalid_json\" } }];\n}\nreturn [{ json: { valid: true, event: body } }];\n"
+      },
+      "id": "wf-a-verify",
+      "name": "Verify HMAC signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cond-valid",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "wf-a-if",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mock stakeholder notification. A real deployment would call email/SMS/push\n// here using event.requesterClerkId / event.ownerClerkId. Logging is the\n// agreed v1 behavior; delivery state lives in Convex, not in n8n.\nconst ev = $input.first().json.event;\nconsole.log(\n  `[LendLoop] ${ev.event}: ${ev.toolName} (${ev.loanStatus}) ` +\n  `requester=${ev.requesterClerkId} owner=${ev.ownerClerkId} ` +\n  `window=${ev.startDate}..${ev.endDate}`\n);\nreturn [{ json: { notified: true, event: ev.event, loanId: ev.loanId } }];\n"
+      },
+      "id": "wf-a-notify",
+      "name": "Notify stakeholders (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { received: true, notified: $json.notified } }}"
+      },
+      "id": "wf-a-ok",
+      "name": "200 accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: $json.reason } }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "wf-a-deny",
+      "name": "401 rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        120
+      ]
+    }
+  ],
+  "connections": {
+    "Loan event webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Notify stakeholders (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "401 rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify stakeholders (mock)": {
+      "main": [
+        [
+          {
+            "node": "200 accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloop-error-handler"
+  },
+  "pinData": {},
+  "id": "lendloop-loan-events"
+}

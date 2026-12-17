@@ -1,0 +1,253 @@
+{
+  "name": "LendLoop — daily overdue reminders",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "id": "wf-b-schedule",
+      "name": "Every day at 08:00 (container timezone)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf-b-manual",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a signed GET for the Convex overdue-loans endpoint. GET has an empty\n// raw body, so we sign `${timestamp}.` exactly. require(\"crypto\") is allowed\n// on the container via NODE_FUNCTION_ALLOW_BUILTIN (docker-compose.yml).\nconst crypto = require(\"crypto\");\nconst secret = $env.N8N_SHARED_SECRET;\nif (!secret) throw new Error(\"N8N_SHARED_SECRET is not set\");\nconst base = ($env.LENDLOOP_CONVEX_URL || \"\").replace(/\\/+$/, \"\");\nif (!base) throw new Error(\"LENDLOOP_CONVEX_URL is not set\");\nconst timestamp = String(Date.now());\nconst signature = crypto\n  .createHmac(\"sha256\", secret)\n  .update(`${timestamp}.`, \"utf8\")\n  .digest(\"hex\");\nreturn [{ json: { url: `${base}/api/overdue-loans`, timestamp, signature } }];\n"
+      },
+      "id": "wf-b-sign-get",
+      "name": "Sign GET /api/overdue-loans",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "wf-b-fetch",
+      "name": "Fetch overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turn one {asOf, loans:[...]} item into one item per overdue loan,\n// carrying the run's reminder date (loan + date = idempotency key server-side).\nconst { asOf, loans } = $input.first().json;\nreturn (loans || []).map((loan) => ({ json: { ...loan, reminderDate: asOf } }));\n"
+      },
+      "id": "wf-b-expand",
+      "name": "One item per overdue loan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Send step: mock notification to the borrower, before the write-back.\n// A real deployment emails/pushes using json.requesterClerkId here.\n// Same-day re-runs cannot double-send: /api/overdue-loans already excludes\n// loans whose reminder for today is recorded as delivered.\nconst items = [];\nfor (const { json } of $input.all()) {\n  console.log(\n    `[LendLoop] overdue reminder (mock send) borrower=${json.requesterClerkId} ` +\n    `tool=\"${json.toolName}\" was due ${json.endDate}`\n  );\n  items.push({ json: { ...json, notified: true } });\n}\nreturn items;\n"
+      },
+      "id": "wf-b-notify",
+      "name": "Notify borrower (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sign one write-back POST per notified loan. We sign the EXACT string the\n// HTTP node sends as the raw body — nothing downstream re-serializes it, so\n// the receiver's verification over raw bytes matches.\nconst crypto = require(\"crypto\");\nconst secret = $env.N8N_SHARED_SECRET;\nif (!secret) throw new Error(\"N8N_SHARED_SECRET is not set\");\nconst base = ($env.LENDLOOP_CONVEX_URL || \"\").replace(/\\/+$/, \"\");\nif (!base) throw new Error(\"LENDLOOP_CONVEX_URL is not set\");\nconst items = [];\nfor (const { json } of $input.all()) {\n  const body = JSON.stringify({\n    loanId: json.loanId,\n    reminderDate: json.reminderDate,\n    delivered: json.notified === true,\n    detail: `Overdue since ${json.endDate} (${json.toolName}) — reminder sent by n8n (mock channel)`,\n  });\n  const timestamp = String(Date.now());\n  const signature = crypto\n    .createHmac(\"sha256\", secret)\n    .update(`${timestamp}.${body}`, \"utf8\")\n    .digest(\"hex\");\n  items.push({\n    json: { url: `${base}/api/automation/reminders`, body, timestamp, signature, loanId: json.loanId },\n  });\n}\nreturn items;\n"
+      },
+      "id": "wf-b-sign-post",
+      "name": "Sign write-back per loan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "allowUnauthorizedCerts": false
+        }
+      },
+      "id": "wf-b-writeback",
+      "name": "Record reminder in Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Every day at 08:00 (container timezone)": {
+      "main": [
+        [
+          {
+            "node": "Sign GET /api/overdue-loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Sign GET /api/overdue-loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign GET /api/overdue-loans": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans": {
+      "main": [
+        [
+          {
+            "node": "One item per overdue loan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per overdue loan": {
+      "main": [
+        [
+          {
+            "node": "Notify borrower (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify borrower (mock)": {
+      "main": [
+        [
+          {
+            "node": "Sign write-back per loan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign write-back per loan": {
+      "main": [
+        [
+          {
+            "node": "Record reminder in Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloop-error-handler"
+  },
+  "pinData": {},
+  "id": "lendloop-daily-reminders"
+}

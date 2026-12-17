@@ -1,0 +1,49 @@
+# Self-hosted n8n for LendLoop's automations.
+#
+#   cp .env.example .env.local   # for the Next.js app (not read by compose)
+#   N8N_SHARED_SECRET=... docker compose up -d
+#
+# The two variables below are read from the shell environment; the defaults
+# are dev-only placeholders, never real secrets. UI: http://localhost:5678
+services:
+  n8n:
+    # Pinned exact version (never :latest for real use) — the workflow exports
+    # in n8n/workflows/ are written against this line's Code/HTTP node types.
+    image: n8nio/n8n:1.123.110
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      # Encrypts n8n's own credential store. Any long random string.
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-dev-only-change-me}
+      # Same secret Convex uses to sign webhook calls (convex env N8N_SHARED_SECRET).
+      N8N_SHARED_SECRET: ${N8N_SHARED_SECRET:-}
+      # Where the workflows call back into Convex. Convex serves its HTTP
+      # actions (convex/http.ts) on the *.convex.site host — NOT the
+      # *.convex.cloud client URL — and a local `npx convex dev` deployment
+      # exposes them on port 3211 (3210 is the client API). host.docker.internal
+      # maps to the host machine through extra_hosts below.
+      # For a cloud deployment use: https://<deployment>.convex.site
+      LENDLOOP_CONVEX_URL: ${LENDLOOP_CONVEX_URL:-http://host.docker.internal:3211}
+      # Code nodes use require("crypto") for HMAC + constant-time compare.
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      # Code nodes read $env.N8N_SHARED_SECRET / $env.LENDLOOP_CONVEX_URL.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # Webhook URLs embedded in outbound links when n8n sits behind a proxy.
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      # Local plain-HTTP development only; production needs secure cookies.
+      N8N_SECURE_COOKIE: "false"
+    # Lets the container reach `host.docker.internal` on Linux too
+    # (Docker Desktop provides it on macOS/Windows already).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+volumes:
+  n8n_data:
